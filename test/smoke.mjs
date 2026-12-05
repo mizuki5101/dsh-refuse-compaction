@@ -19,7 +19,7 @@ import path from 'node:path'
 const TEST_TMP = mkdtempSync(path.join(tmpdir(), 'refuse-compaction-test-'))
 const TRACE_PATH = path.join(TEST_TMP, 'trace.ndjson')
 process.env.DSH_REFUSE_COMPACTION_TRACE = TRACE_PATH
-const { apply } = await import('../lib/index.js')
+const { apply, Config } = await import('../lib/index.js')
 
 const BRIDGE = Symbol.for('dsh.exa-distill.bridge')
 
@@ -51,7 +51,7 @@ function cell(value) {
   return { get: () => value }
 }
 
-function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto' } = {}) {
+function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tierThrows = false, autoResume = 'off', autoResumeMax = 2, autoResumeMinTail = 8192, outputGuard = 'auto', warmup = false, warmupIdleMs = 3000, warmupAwaitMaxMs = 60000 } = {}) {
   return {
     tier: tierThrows ? { get() { throw new Error('cell exploded') } } : cell(tier),
     spareOverflow: cell(spareOverflow),
@@ -60,6 +60,9 @@ function makeConfig({ tier = 'off', spareOverflow = false, promptBar = true, tie
     autoResumeMax: cell(autoResumeMax),
     autoResumeMinTail: cell(autoResumeMinTail),
     outputGuard: cell(outputGuard),
+    warmup: cell(warmup),
+    warmupIdleMs: cell(warmupIdleMs),
+    warmupAwaitMaxMs: cell(warmupAwaitMaxMs),
   }
 }
 
@@ -134,6 +137,10 @@ function mockHarness({
   maxTokens,
   surfaceEvents,
   llmStream,
+  warmup = false,
+  warmupIdleMs = 3000,
+  warmupAwaitMaxMs = 60000,
+  derivedMessages,
 } = {}) {
   const traceStart = readTrace().length
   const listeners = {}
@@ -204,9 +211,10 @@ function mockHarness({
     id: sid,
     header: { id: sid },
     requestHeader: () => ({ config: { provider: 'test-provider', model: 'test-model', ...(maxTokens === undefined ? {} : { maxTokens }) } }),
-    surface: { nodes: surfaceNodes, replaceGeneration: 0 },
+    surface: { nodes: surfaceNodes, replaceGeneration: 0, contentGeneration: 1 },
     eventAt: (seq) => eventLog.get(seq),
     toolHistory: () => undefined,
+    ...(derivedMessages === undefined ? {} : { deriveMessages: () => derivedMessages }),
   }
   const agent = {
     session,
@@ -216,8 +224,9 @@ function mockHarness({
       agent.followups.push(message)
       agent.inbox.nextTurn.push(message)
     },
+    options: { provider: 'test-provider', model: 'test-model' },
   }
-  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard })
+  const config = makeConfig({ tier, spareOverflow, promptBar, tierThrows, autoResume, autoResumeMax, autoResumeMinTail, outputGuard, warmup, warmupIdleMs, warmupAwaitMaxMs })
   apply(ctx, config)
   // 自动探针：触发一次包装安装（turn=0 → 不记回合、不武装临时窗），
   // 模拟真实时序里 pre-step 先于首次压缩尝试。显式 preStep 调用保持幂等。
@@ -1435,4 +1444,233 @@ test('输出守门：临时档同样生效（不是只有禁止档）', async ()
   const res = await callRoute(h, '/refuse-compaction/state.json', { query: `sessionId=${h.sid}` })
   assert.equal(res.json.outputGuard.armed, true)
   assert.equal(res.json.outputGuard.tier, 'temporary')
+})
+
+test('自动预热：schema 默认值必须是关闭', () => {
+  const cfg = Config({})
+  assert.equal(typeof cfg.warmup.get, 'function')
+  assert.equal(cfg.warmup.get(), false, '实验功能默认关闭')
+})
+
+/* -------------------------------------------------------------------------- */
+/* 12. 自动缓存预热（实验）                                                     */
+/* -------------------------------------------------------------------------- */
+
+const WARM_MESSAGES = [
+  { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+  { role: 'user', content: [{ type: 'text', text: 'old' }] },
+  { role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+  { role: 'user', content: [{ type: 'text', text: 'q' }] },
+]
+
+/** 走 llm/stream waterfall 记一条真实请求快照（loop-built：messages[0] 是 system）。 */
+async function primeSnapshot(h, messages = WARM_MESSAGES) {
+  const listener = h.listeners['llm/stream']
+  assert.ok(listener, 'apply 未注册 llm/stream')
+  const options = {
+    provider: 'test-provider', model: 'test-model',
+    messages, system: 'sys',
+    tools: [{ name: 'read' }, { name: 'write' }],
+    toolHistory: { gen: 1 },
+    reasoningEffort: 'high', temperature: 0.7,
+    sessionId: h.sid,
+  }
+  // listener 是 async generator：yield* next()，消费一次即可触发 rememberStreamOptions
+  for await (const _ of listener(options, async function* () { yield { type: 'finish' } })) { /* drain */ }
+}
+
+/** 走 session/event 的 compaction/end 分支。 */
+async function fireCompactionEnd(h, { error } = {}) {
+  // mockHarness 的 turn=0 探针 pre-step 是未 await 的异步函数；先让它跑完，
+  // 否则它的 cancelPendingWarmup('user-input') 会在我们排程之后才落地。
+  await new Promise(r => setTimeout(r, 0))
+  const listener = h.listeners['session/event']
+  assert.ok(listener, 'apply 未注册 session/event')
+  return listener(h.session, {
+    type: 'compaction/end', seq: 9500,
+    data: { compactionId: 'c1', turn: 3, ...(error === undefined ? {} : { error }) },
+  })
+}
+
+/** 等定时器 + 预热流跑完（setTimeout(0) 至少一 tick，再给微任务队列几次机会）。 */
+async function settleWarmup(ticks = 6) {
+  for (let i = 0; i < ticks; i += 1) await new Promise(r => setTimeout(r, 0))
+}
+
+test('自动预热：压缩后按压缩后历史发起一次，warmup-done 落 trace', async () => {
+  const seen = []
+  async function* warmStream(options) {
+    seen.push(options)
+    yield { type: 'finish', reason: { kind: 'completed' } }
+  }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await settleWarmup()
+
+  assert.equal(seen.length, 1, '预热只发一次（不是 cold+hot 两遍）')
+  const opts = seen[0]
+  assert.equal(opts.maxTokens, 1)
+  assert.equal(opts.sessionId, h.sid)
+  assert.equal(opts.messages, WARM_MESSAGES, '用 deriveMessages() 的压缩后历史，不用缓存的旧 messages')
+  assert.equal(opts.tools.length, 2, 'tools 从快照复用')
+  assert.deepEqual(opts.toolHistory, { gen: 1 })
+
+  const done = traceEvents(h.traceStart).filter(e => e.ev === 'warmup-done')
+  assert.equal(done.length, 1)
+  assert.equal(done[0].messages, WARM_MESSAGES.length)
+  assert.equal(done[0].tools, 2)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-scheduled'))
+})
+
+test('自动预热：无快照跳过，不瞎发请求', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  // 不 primeSnapshot
+  await fireCompactionEnd(h)
+  await settleWarmup()
+  assert.equal(seen.length, 0)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.why === 'no-snapshot'))
+})
+
+test('自动预热：失败 end（带 error）不触发', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h, { error: 'summarize failed' })
+  await settleWarmup()
+  assert.equal(seen.length, 0)
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-scheduled').length, 0)
+})
+
+test('自动预热：空闲窗内用户开新轮 → 取消待触发', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 100000, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  // 用户立刻插话（带真实 user 消息，非恢复来源）→ pre-step 取消待触发
+  await preStep(h, 4, [{ role: 'user', content: [{ type: 'text', text: 'real user' }] }])
+  await settleWarmup()
+  assert.equal(seen.length, 0, '空闲窗被用户打断 → 预热不该发')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.stage === 'idle-cancel'))
+})
+
+test('自动预热：pre-step 排队等预热完成（warmup-hold）', async () => {
+  let release
+  const gate = new Promise(r => { release = r })
+  const seen = []
+  async function* warmStream(options) {
+    seen.push(options)
+    await gate
+    yield { type: 'finish', reason: { kind: 'completed' } }
+  }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupAwaitMaxMs: 100000, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await settleWarmup(2)
+  assert.equal(seen.length, 1, '预热已发起')
+
+  let held = false
+  const holding = preStep(h, 4).then(() => { held = true })
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(held, false, 'pre-step 应卡在预热上')
+  release()
+  await holding
+  assert.equal(held, true)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-hold'))
+})
+
+test('自动预热：超时只放行不 abort（保住 KV）', async () => {
+  let release
+  const gate = new Promise(r => { release = r })
+  async function* warmStream() { await gate; yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupAwaitMaxMs: 30, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await settleWarmup(2)
+
+  const t0 = Date.now()
+  await preStep(h, 4)
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 1000, `超时后应迅速放行，实际 ${elapsed}ms`)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-timeout'))
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-abort').length, 0, '超时不 abort')
+  release()
+  await settleWarmup()
+})
+
+test('自动预热：用户点停止（signal abort）掐预热并放行', async () => {
+  let release
+  const gate = new Promise(r => { release = r })
+  async function* warmStream() { await gate; yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 0, warmupAwaitMaxMs: 100000, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await settleWarmup(2)
+
+  const ctrl = new AbortController()
+  const decision = { kind: 'enter' }
+  const holding = h.listeners['agent/pre-step'](
+    { agent: h.agent, messages: [], turn: 4, step: 1, signal: ctrl.signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+    () => decision,
+  )
+  await new Promise(r => setTimeout(r, 10))
+  ctrl.abort()
+  assert.equal(await holding, decision, '停止后立刻放行')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-abort' && e.reason === 'user-stop'))
+  release()
+  await settleWarmup()
+})
+
+test('自动预热：总开关关闭 → 连排程都不做', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: false, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await settleWarmup()
+  assert.equal(seen.length, 0)
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-scheduled' || e.ev === 'warmup-done').length, 0)
+})
+
+test('自动预热：compact-now 成功兜底触发', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ tier: 'manual', warmup: true, warmupIdleMs: 0, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  const res = await callRoute(h, '/refuse-compaction/compact-now', { method: 'POST', query: `sessionId=${h.sid}` })
+  assert.equal(res.json.ok, true)
+  await settleWarmup()
+  assert.equal(seen.length, 1, '路由成功后兜底触发一次')
+})
+
+test('自动预热：恢复轮的继续消息不算用户插话，预热排程不被取消', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 30, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  // 恢复来源的「继续」消息：source.kind = auto-resume，不算用户插话
+  const resumeMsg = { role: 'user', content: [{ type: 'text', text: '继续' }], source: { kind: 'refuse-compaction:auto-resume' } }
+  await preStep(h, 4, [resumeMsg])
+  await new Promise(r => setTimeout(r, 80))
+  assert.equal(seen.length, 1, '恢复轮不该取消刚排程的预热')
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-scheduled'))
+  assert.equal(traceEvents(h.traceStart).filter(e => e.ev === 'warmup-skip' && e.stage === 'idle-cancel').length, 0,
+    '恢复轮不该留下 idle-cancel')
+})
+
+test('自动预热：真实用户插话仍取消（即使同 pre-step 里没压缩）', async () => {
+  const seen = []
+  async function* warmStream(options) { seen.push(options); yield { type: 'finish' } }
+  const h = mockHarness({ warmup: true, warmupIdleMs: 100000, llmStream: warmStream, derivedMessages: WARM_MESSAGES })
+  await primeSnapshot(h)
+  await fireCompactionEnd(h)
+  await preStep(h, 4, [{ role: 'user', content: [{ type: 'text', text: 'real' }] }])
+  await settleWarmup()
+  assert.equal(seen.length, 0)
+  assert.ok(traceEvents(h.traceStart).some(e => e.ev === 'warmup-skip' && e.stage === 'idle-cancel'))
 })
