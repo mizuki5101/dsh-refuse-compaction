@@ -276,6 +276,14 @@ trace 与对话流状态一致。
 
 ## 版本
 
+- **0.2.18**：修 cordis 4（DSH 0.2.3-alpha.2）下的**静默失效**。`connectionGate()` 原来
+  用 `[ctx, ctx?.root]` 一次性取作用域，而 cordis 4 对未 `inject` 的属性读取会直接抛
+  `cannot get property "root" without inject`；这行在 `try` 之外求值，异常冒到宿主的
+  `dispatch().catch()` 后被压成 **400 + 空 body**，插件连一条 trace 都留不下——表现为
+  「宿主照常拦压缩，但询问条和仪表全没了」。现在逐作用域兜住取值（`ctx.root` /
+  `ctx.connection` 都在 try 内，旧版 cordis 行为不变）；`guarded()` 增加 try/catch，
+  异常写 `route-throw` 并以 500 回传原文，不再被宿主吞成空 400；两条 `turnTail` 注册
+  拆成独立 try/catch；`ownerTurn` / `ownerSession` 兼容多种 owner props 形状。
 - **0.2.17**：设置页八条描述全部改写——去掉公式和内部变量名，统一为「上下文窗口 /
   单次输出上限 / 压缩点 / 剩余输出空间」四个词，每条只讲「什么时候生效、会发生什么」。
 - **0.2.16**：输出预算守门（`outputGuard`，独立开关）。历史越过压缩点却没被压时，把本次
